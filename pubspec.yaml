@@ -1,0 +1,25 @@
+name: sync_app
+description: "A new Flutter project."
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ^3.9.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: ^11.0.2
+  path_provider: ^2.1.2
+  nsd: ^3.0.0
+  shared_preferences: ^2.5.5
+  open_filex: ^4.7.0
+  permission_handler: ^12.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
