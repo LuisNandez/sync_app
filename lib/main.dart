@@ -13,6 +13,9 @@ import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:crypto/crypto.dart';
 import 'package:android_intent_plus/android_intent.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:video_thumbnail/video_thumbnail.dart';
+import 'package:image/image.dart' as img;
 
 void main() => runApp(const SyncApp());
 
@@ -221,6 +224,58 @@ class _MainScreenState extends State<MainScreen> {
     SystemNavigator.pop();
   }
 
+  Future<File?> _generarMiniatura(String rutaOriginal) async {
+    final tempDir = await getTemporaryDirectory();
+    final hash = md5.convert(utf8.encode(rutaOriginal)).toString();
+    final thumbPath = '${tempDir.path}/thumb_$hash.webp'; // o .jpg si usas el Plan B
+    final thumbFile = File(thumbPath);
+
+    if (await thumbFile.exists()) return thumbFile;
+
+    String ext = rutaOriginal.split('.').last.toLowerCase();
+    try {
+      if (['jpg', 'jpeg', 'png', 'webp', 'gif'].contains(ext)) {
+        
+        // --- PLAN A: Móviles (Ultra rápido) ---
+        if (Platform.isAndroid || Platform.isIOS) {
+          var result = await FlutterImageCompress.compressAndGetFile(
+            rutaOriginal, thumbPath, format: CompressFormat.webp, quality: 40, minWidth: 200, minHeight: 200,
+          );
+          if (result != null) return File(result.path);
+        } 
+        // --- PLAN B: Escritorio (Windows/Mac/Linux) ---
+        else {
+          // Usamos decodificación pura en Dart. Es un poco más lento, pero funciona en PC.
+          final bytes = await File(rutaOriginal).readAsBytes();
+          final image = img.decodeImage(bytes);
+          if (image != null) {
+            final resized = img.copyResize(image, width: 200);
+            // Guardamos como JPG porque el encoder de WebP puro de Dart es pesado
+            final fallbackPath = '${tempDir.path}/thumb_$hash.jpg'; 
+            final fallbackFile = File(fallbackPath);
+            await fallbackFile.writeAsBytes(img.encodeJpg(resized, quality: 50));
+            return fallbackFile;
+          }
+        }
+      } else if (['mp4', 'mkv', 'avi', 'mov'].contains(ext)) {
+        // video_thumbnail a veces funciona en Windows si tienes dependencias externas, 
+        // pero lo limitamos a móviles por estabilidad.
+        if (Platform.isAndroid || Platform.isIOS) {
+          final uint8list = await VideoThumbnail.thumbnailData(
+            video: rutaOriginal, imageFormat: ImageFormat.WEBP, maxHeight: 200, quality: 40,
+          );
+          if (uint8list != null) {
+            await thumbFile.writeAsBytes(uint8list);
+            return thumbFile;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint("Error al generar miniatura: $e");
+    }
+    return null;
+  }
+
   Future<void> _seleccionarCarpeta() async {
     String? selectedDirectory = await FilePicker.getDirectoryPath();
     if (selectedDirectory != null) {
@@ -374,7 +429,8 @@ class _MainScreenState extends State<MainScreen> {
           }
           else if (path == '/enviar') {
             // Lógica original de recibir archivos
-            String nombre = peticion.headers.value('x-file-name') ?? 'file_${DateTime.now().millisecondsSinceEpoch}';
+            String nombreRaw = peticion.headers.value('x-file-name') ?? 'file_${DateTime.now().millisecondsSinceEpoch}';
+String nombre = Uri.decodeComponent(nombreRaw);
             String? batchId = peticion.headers.value('x-batch-id');
             String? batchTotalStr = peticion.headers.value('x-batch-total-bytes');
             String? md5Header = peticion.headers.value('x-file-md5');
@@ -560,6 +616,25 @@ class _MainScreenState extends State<MainScreen> {
               peticion.response..statusCode = HttpStatus.notFound..close();
             }
           }
+          else if (path == '/thumbnail') {
+            final filePath = peticion.uri.queryParameters['file'];
+            if (filePath == null) {
+               peticion.response..statusCode = HttpStatus.badRequest..close();
+               return;
+            }
+
+            final archivoOriginal = '$_rutaDescarga/$filePath';
+            final File? miniatura = await _generarMiniatura(archivoOriginal);
+
+            if (miniatura != null && await miniatura.exists()) {
+              peticion.response.headers.set(HttpHeaders.contentTypeHeader, 'image/webp');
+              // Para máxima velocidad, indicamos que se puede guardar en caché web
+              peticion.response.headers.set(HttpHeaders.cacheControlHeader, 'max-age=86400'); 
+              await miniatura.openRead().pipe(peticion.response);
+            } else {
+              peticion.response..statusCode = HttpStatus.notFound..close();
+            }
+          }
         }
         // NUEVO: Eliminar
         else if (peticion.method == 'DELETE') {
@@ -621,11 +696,11 @@ class _MainScreenState extends State<MainScreen> {
 
       // Paso 3: Enviar la solicitud de vinculación con la respuesta hasheada
       HttpClientRequest req = await _httpClient!.post(ip, dispositivo.port!, '/vincular').timeout(const Duration(seconds: 10));
-      req.write(jsonEncode({
+      req.add(utf8.encode(jsonEncode({
         'nombre': _miNombre,
         'reto': reto,
         'respuesta': respuestaSegura
-      }));
+      })));
       
       HttpClientResponse res = await req.close().timeout(const Duration(seconds: 10));
 
@@ -673,7 +748,7 @@ class _MainScreenState extends State<MainScreen> {
 
         File archivoLocal = File(pFile.path!);
         HttpClientRequest req = await _httpClient!.post(ip, dispositivo.port!, '/enviar');
-        req.headers.add('x-file-name', pFile.name);
+        req.headers.add('x-file-name', Uri.encodeComponent(pFile.name));
         req.headers.add('x-batch-id', batchId); 
         req.headers.add('x-batch-total-bytes', totalBytesGlobales.toString());
         req.contentLength = pFile.size;
@@ -1145,6 +1220,11 @@ class _RemoteExplorerState extends State<RemoteExplorer> {
   String _searchQuery = "";
   final TextEditingController _searchController = TextEditingController();
 
+  bool _esMultimedia(String nombre) {
+    String ext = nombre.split('.').last.toLowerCase();
+    return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mkv', 'avi', 'mov'].contains(ext);
+  }
+
   // Variables para la cola de descargas
   Queue<String> _colaDescargas = Queue();
   int _descargasActivas = 0;
@@ -1526,7 +1606,7 @@ class _RemoteExplorerState extends State<RemoteExplorer> {
         String parentPath = _rutaString;
         String newRuta = parentPath.isEmpty ? nuevoNombre : '$parentPath/$nuevoNombre';
         
-        req.write(jsonEncode({'old': item.ruta, 'new': newRuta}));
+        req.add(utf8.encode(jsonEncode({'old': item.ruta, 'new': newRuta})));
         HttpClientResponse res = await req.close();
         
         if (res.statusCode == HttpStatus.ok) {
@@ -1646,7 +1726,13 @@ class _RemoteExplorerState extends State<RemoteExplorer> {
       child: _isGridView 
         ? GridView.builder(
             padding: const EdgeInsets.all(8),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 2, childAspectRatio: 1.1, crossAxisSpacing: 8, mainAxisSpacing: 8),
+            // MODIFICACIÓN: Cambio a "MaxCrossAxisExtent" para hacerlo responsivo en PC
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 160, // Ancho máximo de la tarjeta (en píxeles lógicos)
+              childAspectRatio: 1.0,   // Ajustado a 1.0 para que sean más cuadradas, pero puedes regresar a 1.1 si las prefieres rectangulares
+              crossAxisSpacing: 8, 
+              mainAxisSpacing: 8
+            ),
             itemCount: items.length,
             itemBuilder: (c, i) => _buildGridItem(items[i])
           )
@@ -1657,81 +1743,254 @@ class _RemoteExplorerState extends State<RemoteExplorer> {
     );
   }
 
+  // Método para determinar el icono y color según el tipo de archivo
+  (IconData, Color) _obtenerIconoYColor(String nombre, bool esDirectorio) {
+    if (esDirectorio) return (Icons.folder, Colors.amber);
+    
+    // Extraer extensión de forma segura
+    String ext = nombre.contains('.') ? nombre.split('.').last.toLowerCase() : '';
+    
+    switch (ext) {
+      case 'pdf': 
+        return (Icons.picture_as_pdf, Colors.redAccent);
+      case 'apk': 
+        return (Icons.android, Colors.green);
+      case 'jpg': case 'jpeg': case 'png': case 'gif': case 'webp': case 'svg':
+        return (Icons.image, Colors.blue);
+      case 'mp4': case 'mkv': case 'avi': case 'mov': 
+        return (Icons.video_file, Colors.purple);
+      case 'mp3': case 'wav': case 'ogg': case 'm4a': 
+        return (Icons.audio_file, Colors.orange);
+      case 'doc': case 'docx': case 'txt': case 'rtf':
+        return (Icons.description, Colors.blueGrey);
+      case 'xls': case 'xlsx': case 'csv': 
+        return (Icons.table_chart, Colors.green.shade700);
+      case 'ppt': case 'pptx':
+        return (Icons.co_present, Colors.deepOrange);
+      case 'zip': case 'rar': case '7z': case 'tar': case 'gz': 
+        return (Icons.folder_zip, Colors.brown);
+      default: 
+        return (Icons.insert_drive_file, Colors.grey);
+    }
+  }
+
   Widget _buildListItem(FileItem item) {
-    IconData icon = item.esDirectorio ? Icons.folder : Icons.insert_drive_file;
-    Color iconColor = item.esDirectorio ? Colors.amber : Colors.blueGrey;
+    final iconData = _obtenerIconoYColor(item.nombre, item.esDirectorio);
+    IconData icon = iconData.$1;
+    Color iconColor = iconData.$2;
+
+    Widget visualLeading;
+    if (_esMultimedia(item.nombre)) {
+      String urlThumb = 'http://${widget.ip}:${widget.dispositivo.port}/thumbnail?file=${Uri.encodeComponent(item.ruta)}';
+      visualLeading = ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Image.network(
+          urlThumb,
+          width: 40,
+          height: 40,
+          fit: BoxFit.cover,
+          gaplessPlayback: true, // Evita parpadeos al hacer scroll
+          errorBuilder: (c, e, s) => Icon(icon, color: iconColor, size: 36),
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (wasSynchronouslyLoaded) return child;
+            return AnimatedOpacity(
+              opacity: frame == null ? 0 : 1,
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOut,
+              child: child,
+            );
+          },
+        ),
+      );
+    } else {
+      visualLeading = Icon(icon, color: iconColor, size: 36);
+    }
 
     return ListTile(
+      // MODIFICACIÓN AQUÍ: Usamos un Row para mostrar el Checkbox y la imagen juntos
       leading: _isMultiSelect && !item.esDirectorio
-        ? Checkbox(value: _seleccionados.contains(item.ruta), onChanged: (v) {
-            setState(() { v == true ? _seleccionados.add(item.ruta) : _seleccionados.remove(item.ruta); });
-          })
-        : Icon(icon, color: iconColor, size: 36),
+        ? Row(
+            mainAxisSize: MainAxisSize.min, // Importante para que el Row no ocupe todo el ancho
+            children: [
+              Checkbox(
+                value: _seleccionados.contains(item.ruta), 
+                onChanged: (v) {
+                  setState(() { v == true ? _seleccionados.add(item.ruta) : _seleccionados.remove(item.ruta); });
+                }
+              ),
+              const SizedBox(width: 8), // Un pequeño espacio de separación
+              visualLeading, // <--- Aquí mantenemos la miniatura o ícono
+            ],
+          )
+        : visualLeading,
       title: Text(item.nombre, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(item.esDirectorio ? 'Carpeta' : _formatSize(item.tamano)),
       onTap: () {
-        if (_isMultiSelect && !item.esDirectorio) {
-          setState(() { _seleccionados.contains(item.ruta) ? _seleccionados.remove(item.ruta) : _seleccionados.add(item.ruta); });
-        } else if (item.esDirectorio) {
+        if (item.esDirectorio) {
+          // Un toque normal en una carpeta la sigue abriendo
           _entrarDirectorio(item.nombre);
         } else {
-          _mostrarMenuContextual(item);
+          // Un toque normal en un archivo lo selecciona/deselecciona
+          setState(() {
+            _isMultiSelect = true; // Entra en modo selección automáticamente
+            
+            if (_seleccionados.contains(item.ruta)) {
+              _seleccionados.remove(item.ruta); // Si ya estaba, lo quita
+              
+              // Si quitamos el último elemento, apagamos el modo selección
+              if (_seleccionados.isEmpty) {
+                _isMultiSelect = false;
+              }
+            } else {
+              _seleccionados.add(item.ruta); // Si no estaba, lo agrega
+            }
+          });
         }
       },
       onLongPress: () {
-        if (!_isMultiSelect && !item.esDirectorio) {
-          setState(() { _isMultiSelect = true; _seleccionados.add(item.ruta); });
-          HapticFeedback.heavyImpact();
-        } else if (!item.esDirectorio) {
-           _mostrarMenuContextual(item);
+        if (!item.esDirectorio) {
+          // Mantener presionado abre el menú contextual
+          HapticFeedback.heavyImpact(); // Mantenemos la pequeña vibración
+          _mostrarMenuContextual(item);
         }
       },
     );
   }
 
   Widget _buildGridItem(FileItem item) {
-    IconData icon = item.esDirectorio ? Icons.folder : Icons.insert_drive_file;
-    Color iconColor = item.esDirectorio ? Colors.amber : Colors.blueGrey;
+    final iconData = _obtenerIconoYColor(item.nombre, item.esDirectorio);
+    IconData icon = iconData.$1;
+    Color iconColor = iconData.$2;
+
+    Widget centerContent;
+
+    // Verificamos que sea multimedia y no sea una carpeta
+    if (!item.esDirectorio && _esMultimedia(item.nombre)) {
+      String urlThumb = 'http://${widget.ip}:${widget.dispositivo.port}/thumbnail?file=${Uri.encodeComponent(item.ruta)}';
+      
+      centerContent = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch, // Estira la imagen a lo ancho
+        children: [
+          Expanded(
+            child: Container(
+              color: Colors.grey.shade200, // Fondo suave mientras carga
+              child: Image.network(
+                urlThumb,
+                fit: BoxFit.cover, // Llena el espacio sin deformarse
+                gaplessPlayback: true,
+                errorBuilder: (c, e, s) => Icon(icon, color: iconColor, size: 48),
+                // Animación de entrada suave
+                frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                  if (wasSynchronouslyLoaded) return child;
+                  return AnimatedOpacity(
+                    opacity: frame == null ? 0 : 1,
+                    duration: const Duration(milliseconds: 300),
+                    curve: Curves.easeOut,
+                    child: child,
+                  );
+                },
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 8.0, left: 6.0, right: 6.0, bottom: 2.0),
+            child: Text(
+              item.nombre, 
+              maxLines: 1, 
+              overflow: TextOverflow.ellipsis, 
+              textAlign: TextAlign.center, 
+              style: const TextStyle(fontSize: 12)
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6.0),
+            child: Text(
+              _formatSize(item.tamano), 
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.grey, fontSize: 10)
+            ),
+          ),
+        ],
+      );
+    } else {
+      // Diseño para carpetas y archivos comunes (Pdf, Apk, etc.)
+      centerContent = Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: iconColor, size: 48),
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8.0),
+              child: Text(item.nombre, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13)),
+            ),
+            if (!item.esDirectorio) 
+              Text(_formatSize(item.tamano), style: const TextStyle(color: Colors.grey, fontSize: 11)),
+          ],
+        ),
+      );
+    }
 
     return InkWell(
       onTap: () {
-        if (_isMultiSelect && !item.esDirectorio) {
-          setState(() { _seleccionados.contains(item.ruta) ? _seleccionados.remove(item.ruta) : _seleccionados.add(item.ruta); });
-        } else if (item.esDirectorio) {
+        if (item.esDirectorio) {
+          // Un toque normal en una carpeta la sigue abriendo
           _entrarDirectorio(item.nombre);
         } else {
-          _mostrarMenuContextual(item);
+          // Un toque normal en un archivo lo selecciona/deselecciona
+          setState(() {
+            _isMultiSelect = true; // Entra en modo selección automáticamente
+            
+            if (_seleccionados.contains(item.ruta)) {
+              _seleccionados.remove(item.ruta); // Si ya estaba, lo quita
+              
+              // Si quitamos el último elemento, apagamos el modo selección
+              if (_seleccionados.isEmpty) {
+                _isMultiSelect = false;
+              }
+            } else {
+              _seleccionados.add(item.ruta); // Si no estaba, lo agrega
+            }
+          });
         }
       },
       onLongPress: () {
-         if (!_isMultiSelect && !item.esDirectorio) {
-          setState(() { _isMultiSelect = true; _seleccionados.add(item.ruta); });
-          HapticFeedback.heavyImpact();
-        } else if (!item.esDirectorio) {
-           _mostrarMenuContextual(item);
+        if (!item.esDirectorio) {
+          // Mantener presionado abre el menú contextual
+          HapticFeedback.heavyImpact(); // Mantenemos la pequeña vibración
+          _mostrarMenuContextual(item);
         }
       },
       child: Card(
+        // Clip.antiAlias es CRÍTICO aquí para que la miniatura no se desborde de las esquinas redondeadas del Card
+        clipBehavior: Clip.antiAlias, 
         color: _seleccionados.contains(item.ruta) ? Colors.blue.shade50 : Colors.white,
+        elevation: 1,
+        // Agregamos un borde azul cuando está seleccionado para que resalte más en modo Grid
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: _seleccionados.contains(item.ruta) ? const Color(0xFF007AFF) : Colors.transparent,
+            width: 2,
+          ),
+        ),
         child: Stack(
           children: [
-            Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(icon, color: iconColor, size: 48),
-                  const SizedBox(height: 8),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8.0),
-                    child: Text(item.nombre, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13)),
-                  ),
-                  if (!item.esDirectorio) Text(_formatSize(item.tamano), style: const TextStyle(color: Colors.grey, fontSize: 11)),
-                ],
-              ),
-            ),
-            if (_isMultiSelect && !item.esDirectorio) Positioned(top: 4, right: 4, child: Checkbox(value: _seleccionados.contains(item.ruta), onChanged: (v) {
-              setState(() { v == true ? _seleccionados.add(item.ruta) : _seleccionados.remove(item.ruta); });
-            }))
+            centerContent,
+            if (_isMultiSelect && !item.esDirectorio) 
+              Positioned(
+                top: 4, 
+                right: 4, 
+                child: Checkbox(
+                  // Fondo blanco para que el checkbox no se pierda si la imagen es oscura
+                  fillColor: WidgetStateProperty.resolveWith((states) => states.contains(WidgetState.selected) ? const Color(0xFF007AFF) : Colors.white),
+                  checkColor: Colors.white,
+                  value: _seleccionados.contains(item.ruta), 
+                  onChanged: (v) {
+                    setState(() { v == true ? _seleccionados.add(item.ruta) : _seleccionados.remove(item.ruta); });
+                  }
+                )
+              )
           ],
         ),
       ),
